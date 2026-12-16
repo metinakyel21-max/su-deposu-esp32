@@ -1,0 +1,113 @@
+# Su deposu dolum pompası - HA otomasyonu (TASLAK)
+# Röle HA'ya eklenince ROLE yerine gerçek varlık adı yazılır (ör. switch.depo_pompa_role),
+# BILDIRIM yerine telefon bildirim VARLIĞI (ör. notify.iphone; servis notify.send_message).
+# Eşikler ve süre ESP'nin web sayfasından değiştirilir; bu otomasyon onları okur.
+#
+# Güvenlik kuralı: pompayı AÇAN tek yol "Otomatik Kontrol" açıkken çalışır.
+# 2026-12-15 Ev sahibi: "Otomatik Kontrol" KAPALIYKEN pompa elle (pano/Smart Life/tuş) açılırsa depo doluluğuna
+# BAKILMAZ, hiçbir kural kapatmaz (sondaj ayrı açılıyor). Kapatan kurallar yalnız Otomatik açıkken çalışır
+# (kart çevrimdışı, HA yeniden başlamış olsa bile). Dakikalık kontrol, kaçırılan bir geçişi de yakalar.
+
+alias: Su deposu dolum pompası
+mode: queued
+max: 5
+triggers:
+  - id: dusuk
+    trigger: numeric_state
+    entity_id: sensor.su_deposu_doluluk
+    below: number.su_deposu_pompa_acma_seviyesi
+    for: { seconds: 30 }
+  # 2026-12-03: "for: 10 sn" kaldirildi -- sensor 95 civarinda titreyince sure hep sifirlaniyor,
+  # kapatma dakikalik kontrole kaliyordu (pompa 1 dk fazla calisti, depo %99'a cikti).
+  - id: dolu
+    trigger: template
+    value_template: >-
+      {{ states('sensor.su_deposu_doluluk') | float(-1)
+         >= states('number.su_deposu_pompa_kapatma_seviyesi') | float(90) }}
+  # 2026-12-03: pompa HERHANGI bir yoldan (pano, Smart Life, cihaz tusu) acildigi an kontrol:
+  # depo doluysa / olcum yoksa hemen kapatilir (once 60 sn'ye kadar calisiyordu).
+  - id: role
+    trigger: state
+    entity_id: ROLE
+    to: "on"
+  # 2026-12-03 Ev sahibi: "ayarlari kac yaparsam hemen ona gore davransin" -> esik/sure/otomatik
+  # (pano, ESP sayfasi ya da Smart Life'tan) degistigi an yeniden kontrol.
+  - id: kontrol
+    trigger: state
+    entity_id:
+      - number.su_deposu_pompa_acma_seviyesi
+      - number.su_deposu_pompa_kapatma_seviyesi
+      - number.su_deposu_pompa_azami_suresi
+      - switch.su_deposu_otomatik_kontrol
+  - id: kontrol
+    trigger: time_pattern
+    minutes: "/1"
+  - id: kontrol
+    trigger: homeassistant
+    event: start
+actions:
+  - variables:
+      role_acik: "{{ is_state('ROLE', 'on') }}"
+      doluluk: "{{ states('sensor.su_deposu_doluluk') }}"
+      olcum_yok: >-
+        {{ doluluk in ['unknown', 'unavailable']
+           or not is_state('binary_sensor.su_deposu_sensor_arizasi', 'off') }}
+      dolu_mu: >-
+        {{ doluluk | float(-1) >= states('number.su_deposu_pompa_kapatma_seviyesi') | float(90) }}
+      sure_doldu: >-
+        {{ role_acik and (now() - states.ROLE.last_changed).total_seconds()
+           > states('number.su_deposu_pompa_azami_suresi') | float(120) * 60 }}
+      otomatik: "{{ is_state('switch.su_deposu_otomatik_kontrol', 'on') }}"
+      # acma >= kapatma yanlis ayarinda ac-kapa dongusu olmasin: kapatma esiginin altinda olmali
+      dusuk_mu: >-
+        {{ doluluk | float(101) < states('number.su_deposu_pompa_acma_seviyesi') | float(10)
+           and doluluk | float(101) < states('number.su_deposu_pompa_kapatma_seviyesi') | float(90) }}
+  - choose:
+      # 1) Ölçüm yok / kart kopuk: kapat (kısa açılış boşluğu için 2 dk tolerans: sensör 2 dk geçersizse)
+      - conditions:
+          - "{{ otomatik and role_acik and olcum_yok }}"
+          - condition: or
+            conditions:
+              - condition: state
+                entity_id: sensor.su_deposu_doluluk
+                state: [unknown, unavailable]
+                for: { minutes: 2 }
+              - condition: state
+                entity_id: binary_sensor.su_deposu_sensor_arizasi
+                state: ["on", unavailable, unknown]
+                for: { minutes: 2 }
+        sequence:
+          - action: switch.turn_off
+            target: { entity_id: ROLE }
+          - action: notify.send_message
+            target: { entity_id: BILDIRIM }
+            data:
+              title: Su deposu
+              message: Seviye sensörü ölçemiyor ya da kart bağlantısı koptu; pompa durduruldu.
+      # 2) Depo doldu: kapat
+      - conditions: "{{ otomatik and role_acik and dolu_mu }}"
+        sequence:
+          - action: switch.turn_off
+            target: { entity_id: ROLE }
+      # 3) Azami süre aşıldı: kapat + uyar
+      #    Otomatik de kapatılır: yoksa dakikalık kontrol pompayı hemen yeniden açar
+      #    (sondaj kuruysa sonsuz aç-kapa olur).
+      - conditions: "{{ otomatik and sure_doldu }}"
+        sequence:
+          - action: switch.turn_off
+            target: { entity_id: ROLE }
+          - action: switch.turn_off
+            target: { entity_id: switch.su_deposu_otomatik_kontrol }
+          - action: notify.send_message
+            target: { entity_id: BILDIRIM }
+            data:
+              title: Su deposu
+              message: >-
+                Pompa {{ states('number.su_deposu_pompa_azami_suresi') | int(120) }} dakikadır
+                çalışıyor ama depo dolmadı; durduruldu ve otomatik kontrol kapatıldı.
+                Su kaynağını / boruyu kontrol edin, sonra su deposu sayfasından otomatiği açın.
+      # 4) Su azaldı ve otomatik açık: aç (yalnız ölçüm geçerliyken)
+      - conditions: "{{ otomatik and not role_acik and not olcum_yok and dusuk_mu }}"
+        sequence:
+          - action: switch.turn_on
+            target: { entity_id: ROLE }

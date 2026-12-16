@@ -1,0 +1,382 @@
+# Su deposu seviye ölçer - DÜZ ESP32 (WROOM, esp32dev) + HC-SR04  [S3 sürümünün kopyası, yalnız kart+pin farklı]
+# Bağlantı: VCC->5V(VIN), GND->GND, Trig->GPIO25, Echo->(1k/2k bölücü)->GPIO26   (GPIO6-11 düz ESP32'de flash pini, kullanılamaz)
+# (2026-11-28 şu an: VCC 3V3'te, direnç yok -> güvenli ama ölçümler kararsız)
+# Pompa kararını Home Assistant verir (otomasyon); bu kart yalnız ölçer ve ayarları tutar.
+
+esphome:
+  name: su-deposu
+  friendly_name: Su Deposu
+  compile_process_limit: 1   # 3 GB RAM'li PC: derleme tek iş parçacığıyla
+  # Yedek Wi-Fi: kayitliysa ana agin yanina eklenir; kart hangisini bulursa ona baglanir.
+  # (WiFi kurulumundan once, metin kutulari geri yuklendikten sonra: HARDWARE 800 > 300 > WIFI 250)
+  on_boot:
+    - priority: 300
+      then:
+        - lambda: |-
+            std::string ad = id(yedek_wifi_adi).state;
+            if (ad.empty()) return;
+            wifi::WiFiAP ana;
+            ana.set_ssid("${ana_ssid}");
+            ana.set_password("${ana_parola}");
+            ana.set_manual_ip(0);   // MANUAL_IP_TABLE[0] = yukaridaki sabit .36
+            wifi::WiFiAP yedek;
+            yedek.set_ssid(ad);
+            yedek.set_password(id(yedek_wifi_sifre).state);
+            wifi::global_wifi_component->init_sta(2);
+            wifi::global_wifi_component->add_sta(ana);
+            wifi::global_wifi_component->add_sta(yedek);
+            ESP_LOGI("yedek_ag", "Yedek Wi-Fi etkin (ana + yedek)");
+  includes:
+    - seviye.h
+    - tuyalink.h   # Tuya bulutuna doluluk raporu (Smart Life'ta gorunsun)
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+    advanced:
+      # Tuya (TLS MQTT) icin: ESPHome bunlari varsayilan olarak derlemez
+      include_builtin_idf_components: [mqtt, tcp_transport, esp-tls]
+      disable_mbedtls_tls: false
+
+logger:
+  hardware_uart: UART0   # kayıtlar CH343 (COMx) portundan görünsün
+
+api:
+  encryption:
+    key: !secret api_anahtari
+  reboot_timeout: 0s   # HA baglanmadi diye yeniden baslama
+
+ota:
+  - platform: esphome
+    encryption: {}   # api anahtarını kullanır
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_parola
+  # Sabit adres (web sayfasi hep ayni adreste); yedek agda adres otomatik (DHCP).
+  # Iki ag da yoksa "Su-Deposu-Kurulum" agini acar; telefonla baglanip yeni Wi-Fi girilir.
+  manual_ip:
+    static_ip: 192.168.1.21
+    gateway: 192.168.1.1
+    subnet: 255.255.255.0
+    dns1: 192.168.1.1
+  reboot_timeout: 0s   # kurulum agindayken yeniden baslayip formu bolmesin
+  ap:
+    ssid: "Su-Deposu-Kurulum"
+    password: !secret yedek_ag_parola
+
+captive_portal:
+
+# Tuya imzasi icin gercek saat gerekir (zaman damgali parola)
+time:
+  - platform: sntp
+    id: sntp_zaman
+    servers: [pool.ntp.org, time.google.com, time.cloudflare.com]
+
+substitutions:
+  ana_ssid: !secret wifi_ssid
+  ana_parola: !secret wifi_parola
+  tuya_id: !secret tuya_cihaz_id
+  tuya_sir: !secret tuya_cihaz_sir
+
+# Tuya: 10 sn'de bir baglanti bekcisi + uygulamadan gelen ayarlar + rapor (HA'dan bagimsiz)
+interval:
+  - interval: 10s
+    then:
+      - lambda: |-
+          tuyalink::bekci("${tuya_id}", "${tuya_sir}");
+          // Smart Life'tan gelen ayarlari uygula (sinir disi degerleri ESPHome reddeder)
+          std::string j;
+          while (tuyalink::bekleyen(j)) {
+            float v; bool b; std::string t; bool wifi_degisti = false;
+            if (tuyalink::json_sayi(j, "bos_mesafe", v)) id(bos_mesafe).make_call().set_value(v).perform();
+            if (tuyalink::json_sayi(j, "dolu_mesafe", v)) id(dolu_mesafe).make_call().set_value(v).perform();
+            if (tuyalink::json_sayi(j, "depo_hacmi", v)) id(depo_hacmi).make_call().set_value(v).perform();
+            if (tuyalink::json_sayi(j, "pompa_acma", v)) id(acma_seviyesi).make_call().set_value(v).perform();
+            if (tuyalink::json_sayi(j, "pompa_kapatma", v)) id(kapatma_seviyesi).make_call().set_value(v).perform();
+            if (tuyalink::json_sayi(j, "pompa_azami", v)) id(azami_sure).make_call().set_value(v).perform();
+            if (tuyalink::json_mantik(j, "otomatik_kontrol", b)) { if (b) id(otomatik_kontrol).turn_on(); else id(otomatik_kontrol).turn_off(); }
+            if (tuyalink::json_metin(j, "yedek_wifi_adi", t) && t.size() <= 32) { id(yedek_wifi_adi).make_call().set_value(t).perform(); wifi_degisti = true; }
+            if (tuyalink::json_metin(j, "yedek_wifi_sifre", t) && t.size() <= 64) { id(yedek_wifi_sifre).make_call().set_value(t).perform(); wifi_degisti = true; }
+            if (wifi_degisti) id(yedek_uygula).execute();
+          }
+          // Degerleri Tuya'ya bildir (degisen hemen / 5 dk'da bir hepsi)
+          tuyalink::sayi("doluluk", id(doluluk).state, 0, 100);
+          tuyalink::mantik("sensor_arizasi", id(sensor_arizasi).state);
+          tuyalink::sayi("mesafe", id(mesafe).state, 0, 500);
+          tuyalink::sayi("wifi_sinyali", id(wifi_sinyali).state, -100, 0);
+          tuyalink::sayi("bos_mesafe", id(bos_mesafe).state, 20, 500, true);
+          tuyalink::sayi("dolu_mesafe", id(dolu_mesafe).state, 5, 400, true);
+          tuyalink::sayi("depo_hacmi", id(depo_hacmi).state, 100, 20000, true);
+          tuyalink::sayi("pompa_acma", id(acma_seviyesi).state, 0, 90, true);
+          tuyalink::sayi("pompa_kapatma", id(kapatma_seviyesi).state, 10, 95, true);
+          tuyalink::sayi("pompa_azami", id(azami_sure).state, 5, 600, true);
+          tuyalink::mantik("otomatik_kontrol", id(otomatik_kontrol).state, true);
+          tuyalink::metin("yedek_wifi_adi", id(yedek_wifi_adi).state);
+          // 2026-12-04: Smart Life kurallari esik icermesin -> karar ESP'de (HA otomasyonuyla ayni formul)
+          {
+            float d = id(doluluk).state, ac = id(acma_seviyesi).state, ka = id(kapatma_seviyesi).state;
+            bool ariza = id(sensor_arizasi).state || std::isnan(d);
+            tuyalink::mantik("depo_dolu", ariza || d >= ka, true);
+            tuyalink::mantik("pompa_calismali", id(otomatik_kontrol).state && !ariza && d < ac && d < ka, true);
+          }
+          tuyalink::gonder();
+          if (!wifi::global_wifi_component->is_connected()) tuyalink::son_bagli_ms = millis();  // Wi-Fi yoksa sayma
+          if (tuyalink::uzun_kopuk()) { ESP_LOGW("tuyalink", "30 dk Tuya yok, yeniden baslatiliyor"); App.safe_reboot(); }
+
+# Kendi sade arayüzümüz (web/arayuz.js); internete ihtiyaç duymaz.
+web_server:
+  port: 80
+  version: 3
+  js_url: ""
+  css_url: ""
+  js_include: web/arayuz.js
+  ota: false   # parolasız /update kapalı; güncelleme yalnız şifreli ESPHome OTA ile
+
+globals:
+  - id: son_gecerli_olcum
+    type: uint32_t
+    initial_value: "0"
+
+sensor:
+  - platform: ultrasonic
+    id: mesafe
+    name: "Mesafe"
+    trigger_pin: GPIO25
+    echo_pin:
+      number: GPIO26
+      mode:
+        input: true
+        pulldown: true   # kablo kopuk/boşta iken sahte ölçüm olmasın
+    update_interval: 1s
+    pulse_time: 20us   # 3V3 beslemede sensor 10 us tetige gec/zayif tepki veriyordu
+    timeout: 4m
+    unit_of_measurement: cm
+    accuracy_decimals: 1
+    icon: mdi:arrow-expand-vertical
+    entity_category: diagnostic
+    filters:
+      - multiply: 100
+      - median:
+          window_size: 7
+          send_every: 3
+          send_first_at: 3
+      # 2026-12-16 Pi hafifletme: 0,3 cm'den az degisimi HA'ya gonderme; degismese de 30 sn'de bir gonder
+      - delta: 0.3
+      - heartbeat: 30s
+    on_raw_value:
+      then:
+        - lambda: |-
+            if (!std::isnan(x)) id(son_gecerli_olcum) = millis();
+
+  - platform: template
+    id: doluluk
+    name: "Doluluk"
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    icon: mdi:water-percent
+    state_class: measurement
+    update_interval: 3s
+    lambda: |-
+      if (id(sensor_arizasi).state) return NAN;
+      return seviye::doluluk(id(mesafe).state, id(bos_mesafe).state, id(dolu_mesafe).state);
+    filters:
+      - delta: 0.5       # 2026-12-16: %0,5'ten kucuk degisim HA'ya gitmesin (pompa esikleri 0,5 duyarlilikla calisir)
+      - heartbeat: 30s
+
+  - platform: template
+    id: su_miktari
+    name: "Su Miktarı"
+    unit_of_measurement: L
+    device_class: volume_storage
+    accuracy_decimals: 0
+    state_class: measurement
+    update_interval: 3s
+    lambda: |-
+      return seviye::litre(id(doluluk).state, id(depo_hacmi).state);
+    filters:
+      - delta: 2.0
+      - heartbeat: 30s
+
+  - platform: wifi_signal
+    id: wifi_sinyali
+    name: "Wi-Fi Sinyali"
+    update_interval: 60s
+    entity_category: diagnostic
+
+binary_sensor:
+  # 30 sn geçerli ölçüm yoksa arıza: HA pompayı durdurur.
+  - platform: template
+    id: sensor_arizasi
+    name: "Sensör Arızası"
+    device_class: problem
+    lambda: |-
+      return millis() - id(son_gecerli_olcum) > 30000;
+
+number:
+  - platform: template
+    id: bos_mesafe
+    name: "Boş Depo Mesafesi"
+    icon: mdi:arrow-collapse-down
+    unit_of_measurement: cm
+    min_value: 20
+    max_value: 500
+    step: 1
+    initial_value: 180
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+
+  - platform: template
+    id: dolu_mesafe
+    name: "Dolu Depo Mesafesi"
+    icon: mdi:arrow-collapse-up
+    unit_of_measurement: cm
+    min_value: 5
+    max_value: 400
+    step: 1
+    initial_value: 30
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+
+  - platform: template
+    id: depo_hacmi
+    name: "Depo Hacmi"
+    icon: mdi:barrel
+    unit_of_measurement: L
+    min_value: 100
+    max_value: 20000
+    step: 50
+    initial_value: 3000
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+
+  - platform: template
+    id: acma_seviyesi
+    name: "Pompa Açma Seviyesi"
+    icon: mdi:pump
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 90
+    step: 1
+    initial_value: 10
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+
+  - platform: template
+    id: kapatma_seviyesi
+    name: "Pompa Kapatma Seviyesi"
+    icon: mdi:pump-off
+    unit_of_measurement: "%"
+    min_value: 10
+    max_value: 95   # 100 olursa doluluk kırpıldığı için kapatma eşiği hiç aşılmaz
+    step: 1
+    initial_value: 90
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+
+  - platform: template
+    id: azami_sure
+    name: "Pompa Azami Süresi"
+    icon: mdi:timer-outline
+    unit_of_measurement: min
+    min_value: 5
+    max_value: 600
+    step: 5
+    initial_value: 120
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+
+# Yedek Wi-Fi (bu sayfadan ya da Smart Life'tan girilir; bos birakilirsa yalniz ana ag)
+text:
+  - platform: template
+    id: yedek_wifi_adi
+    name: "Yedek Wi-Fi Adı"
+    icon: mdi:wifi-plus
+    optimistic: true
+    restore_value: true
+    min_length: 0
+    max_length: 32
+    mode: text
+    entity_category: config
+  - platform: template
+    id: yedek_wifi_sifre
+    name: "Yedek Wi-Fi Şifresi"
+    icon: mdi:form-textbox-password
+    optimistic: true
+    restore_value: true
+    min_length: 0
+    max_length: 64
+    mode: password
+    entity_category: config
+
+script:
+  # Ayar degisince 20 sn bekleyip yeniden baslar (iki kutu ard arda girilebilsin diye 'restart')
+  - id: yedek_uygula
+    mode: restart
+    then:
+      - delay: 20s
+      - lambda: 'ESP_LOGI("yedek_ag", "Yedek Wi-Fi ayari icin yeniden baslatiliyor");'
+      - lambda: 'App.safe_reboot();'
+
+switch:
+  # Kapalıyken HA otomasyonu pompaya dokunmaz (bakım/temizlik için).
+  - platform: template
+    id: otomatik_kontrol
+    name: "Otomatik Kontrol"
+    icon: mdi:auto-mode
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+
+button:
+  # Depo o anda boşken / tam doluyken basılır: ölçülen mesafe ayar olarak kaydedilir.
+  - platform: template
+    name: "Şimdiki Ölçüm Boş"
+    icon: mdi:arrow-collapse-down
+    entity_category: config
+    on_press:
+      - if:
+          condition:
+            # yanlış tuşa basılırsa (dolu depoda "boş") ayar ters dönmesin
+            lambda: "return !std::isnan(id(mesafe).state) && id(mesafe).state > id(dolu_mesafe).state + 10;"
+          then:
+            - number.set:
+                id: bos_mesafe
+                value: !lambda "return roundf(id(mesafe).state);"
+
+  - platform: template
+    name: "Şimdiki Ölçüm Dolu"
+    icon: mdi:arrow-collapse-up
+    entity_category: config
+    on_press:
+      - if:
+          condition:
+            lambda: "return !std::isnan(id(mesafe).state) && id(mesafe).state < id(bos_mesafe).state - 10;"
+          then:
+            - number.set:
+                id: dolu_mesafe
+                value: !lambda "return roundf(id(mesafe).state);"
+
+  - platform: template
+    name: "Yedek Wi-Fi Kaydet ve Uygula"
+    icon: mdi:wifi-sync
+    entity_category: config
+    on_press:
+      - script.execute: yedek_uygula
+
+  - platform: restart
+    name: "Yeniden Başlat"
+    entity_category: diagnostic
