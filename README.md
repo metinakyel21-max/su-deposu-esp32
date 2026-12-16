@@ -97,5 +97,68 @@ switch:
   [`ev-otomasyon-home-assistant`](https://github.com/metinakyel21-max/ev-otomasyon-home-assistant) README'sine bakın.
 - Evde var/yok bilgisi (`person.ornek_kisi`) Home Assistant tarafında telefon uygulamasıyla çözülür; karta eklenmez.
 
+## Otomasyon örnekleri
+
+Örnekler genel olup varlık adları, eşikler ve süreler uydurmadır; kendi sisteminize göre değiştirin. Eşik ve süreleri `input_number`
+yardımcılarında tutmanız önerilir (tanımları için [`ev-otomasyon-home-assistant`](https://github.com/metinakyel21-max/ev-otomasyon-home-assistant) README'sindeki "Otomasyon örnekleri" bölümüne bakın).
+
+**Doluluğa göre pompa aç/kapat** (kart yalnızca ölçer, kararı HA verir):
+```yaml
+automation:
+  - alias: "Örnek: depo dolum pompası"
+    mode: queued
+    triggers:
+      - trigger: numeric_state
+        entity_id: sensor.ornek_depo_doluluk
+        below: input_number.ornek_acma_seviyesi
+        id: dusuk
+      - trigger: numeric_state
+        entity_id: sensor.ornek_depo_doluluk
+        above: input_number.ornek_kapatma_seviyesi
+        id: dolu
+    conditions:
+      - condition: state
+        entity_id: input_boolean.ornek_otomatik
+        state: "on"
+    actions:
+      - choose:
+          - conditions: "{{ trigger.id == 'dusuk' }}"
+            sequence: [{ action: switch.turn_on, target: { entity_id: switch.ornek_pompa } }]
+          - conditions: "{{ trigger.id == 'dolu' }}"
+            sequence: [{ action: switch.turn_off, target: { entity_id: switch.ornek_pompa } }]
+```
+**Uyarlama:** Sensör ve anahtar adlarını kendi varlıklarınızla değiştirin. Kart bağlantısı koparsa pompayı kapatmak için ikinci bir otomasyon ekleyin:
+```yaml
+automation:
+  - alias: "Örnek: kart kopunca pompayı kapat"
+    triggers:
+      - trigger: state
+        entity_id: sensor.ornek_depo_doluluk
+        to: "unavailable"
+    actions:
+      - action: switch.turn_off
+        target: { entity_id: switch.ornek_pompa }
+      - action: notify.ornek_telefon
+        data: { message: "Depo kartı yanıt vermiyor; pompa kapatıldı." }
+```
+
+**Pompa uzun süre açık kalırsa bildir**
+```yaml
+automation:
+  - alias: "Örnek: pompa çok uzun açık"
+    triggers:
+      - trigger: state
+        entity_id: switch.ornek_pompa
+        to: "on"
+        for: { minutes: "{{ states('input_number.ornek_sure_dk') | int }}" }
+    actions:
+      - action: switch.turn_off
+        target: { entity_id: switch.ornek_pompa }
+      - action: notify.ornek_telefon
+        data: { message: "Pompa azami süreyi aştı ve kapatıldı." }
+```
+
+Güvenlik ile ilgili (kapı, kilit, kamera, alarm) genel örnek otomasyonlar için yukarıdaki HA deposunun README'sine bakın.
+
 ## Lisans
 MIT, bkz. `LICENSE`.
